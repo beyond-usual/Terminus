@@ -4,7 +4,7 @@ import {Server} from "socket.io";
 import { redisClient,connectRedis } from "./src/config/redis.js";
 import { socketAuthMiddleware } from "./src/middleware/auth.js";
 import { startMatchmaker } from "./src/workers/matchmaker.js";
-import { saveConfirmedMatch } from "./src/services/matchService.js";
+import { getActiveMatchForUser, saveConfirmedMatch } from "./src/services/matchService.js";
 import dotenv from 'dotenv';
 import geohash from 'ngeohash';
 
@@ -26,6 +26,21 @@ app.get('/' , (req,res)=>{
     res.send("Cab Pool(Terminus) backend is live");
 })
 
+app.get('api/matches/active' , async(req,res)=>{
+    try {
+        const userId = req.query.userId;
+        if(!userId){
+            return res.status(400).json({error : "userId is required"});
+        }
+
+        const activeMatch = await getActiveMatchForUser(userId);
+        return res.status(200).json({activeMatch});
+    } catch (error) {
+        console.error('Active match recovery error' , error);
+        return res.status(500).json({error : "Failed to check active match status"});
+    }
+
+} )
 
 const userSocketMap = new Map();
 

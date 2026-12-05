@@ -29,3 +29,21 @@ export const saveConfirmedMatch = async({matchId , match , reqA})=>{
 
     return data;
 }
+
+export const getActiveMatchForUser = async (userId) =>{
+    const {data ,error} = await supabase
+        .from('matches')
+        .select('*')
+        .eq('status' , 'confirmed')
+        .or(`user_a.eq.${userId} , user_b.eq.${userId}`)
+        .order('created_at' , {ascending : false})
+        .limit(1)
+        .maybeSingle();
+
+    if(error){
+        throw new Error(`Failed to fetch active match ,${error.message}`)
+    }
+
+    return data;
+
+}
