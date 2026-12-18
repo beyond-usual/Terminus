@@ -8,10 +8,19 @@ import { getActiveMatchForUser, saveConfirmedMatch } from "./src/services/matchS
 import dotenv from 'dotenv';
 import crypto from 'crypto';
 import geohash from 'ngeohash';
+import cors from 'cors';
 import { URLSearchParams } from "url";
 
 dotenv.config();
 const app = express();
+
+app.use(cors({
+    origin : process.env.FRONTEND_URL || 'http://localhost:3000',
+    methods : ['GET' , 'POST' , 'PATCH' , 'OPTIONS'],
+    allowedHeaders : ['Content_Type' , 'Authorization']
+}))
+
+app.use(express.json);
 
 //Wrap express with the raw HTTP server
 const server = http.createServer(app);
@@ -81,6 +90,29 @@ app.get('/api/places/autocomplete' , requireAuth , async(req,res)=>{
     } catch (error) {
         console.error("Autocomplete proxy error",error);
         res.status(500).json({error:'Failed to fetch place suggestion'});
+    }
+})
+
+app.patch('api/matches/:matchId/complete' , requireAuth , async(req,res)=>{
+    try {
+        const {matchId} = req.params;
+        const completedMatch = await completeMatch(matchId,req.UserId);
+
+        if(!completedMatch){
+            return res.status(404).json({error:'Active match not found or not authorized'});
+        }
+
+        const roomName = `match:${matchId}`;
+        io.to(roomName).emit('match_completed' , {
+            matchId,
+            completedBy : req.userId
+        });
+        io.in(roomName).socketsLeave(roomName);
+        return res.status(200).json({match : completedMatch});
+
+    } catch (error) {
+        console.error('Complete match error:',error);
+        return res.status(500).json({error:"Failed to complete match"});
     }
 })
 

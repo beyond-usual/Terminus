@@ -45,5 +45,22 @@ export const getActiveMatchForUser = async (userId) =>{
     }
 
     return data;
+ 
+}
 
+export const completeMatch = async(matchId , userId) =>{
+    const {data , error} = await supabase
+    .from('matches')
+    .update({status : 'completed'})
+    .eq('id',matchId)
+    .eq('status' , 'confirmed')
+    .or(`user_a.eq.${userId},user_b.eq.${userId}`)
+    .select()
+    .maybeSingle()
+
+    if(error){
+        throw new Error(`Failed to complete match: ${error.message}`);
+    }
+
+    return data;
 }
