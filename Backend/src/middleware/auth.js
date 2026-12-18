@@ -34,3 +34,33 @@ export const socketAuthMiddleware = async (socket , next) =>{
         return next(new Error("Internal server error during authentication"));
     }
 }
+
+export const requireAuth = async(req , res , next) =>{
+    //Dev bypass for local testing
+    if(process.env.NODE_ENV === "development" && req.query.testUserId){
+        req.userId = req.query.testUserId;
+        return next();
+    }
+
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith('Bearer')?authHeader.slice(7) : null;
+
+    if(!token){
+        return res.status(401).json({error : 'Unauthorised : no token provided'});
+    }
+
+    try{
+        const {data , error} = await supabase.auth.getUser(token);
+
+        if(error || !data?.user){
+            return res.status(401).json({error : 'Unauthorised : invalid token'});
+        }
+
+        req.userId = data.user.id;
+        next();
+    }
+    catch(error){
+        console.error('HTTP Auth middleware error:', error);
+        return res.status(500).json({error : "Invalid server error while authentication"});
+    }
+} 

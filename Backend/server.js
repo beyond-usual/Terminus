@@ -2,11 +2,13 @@ import express from "express";
 import http from "http";
 import {Server} from "socket.io";
 import { redisClient,connectRedis } from "./src/config/redis.js";
-import { socketAuthMiddleware } from "./src/middleware/auth.js";
+import { requireAuth , socketAuthMiddleware } from "./src/middleware/auth.js";
 import { startMatchmaker } from "./src/workers/matchmaker.js";
 import { getActiveMatchForUser, saveConfirmedMatch } from "./src/services/matchService.js";
 import dotenv from 'dotenv';
+import crypto from 'crypto';
 import geohash from 'ngeohash';
+import { URLSearchParams } from "url";
 
 dotenv.config();
 const app = express();
@@ -26,14 +28,9 @@ app.get('/' , (req,res)=>{
     res.send("Cab Pool(Terminus) backend is live");
 })
 
-app.get('api/matches/active' , async(req,res)=>{
+app.get('/api/matches/active' ,requireAuth , async(req,res)=>{
     try {
-        const userId = req.query.userId;
-        if(!userId){
-            return res.status(400).json({error : "userId is required"});
-        }
-
-        const activeMatch = await getActiveMatchForUser(userId);
+        const activeMatch = await getActiveMatchForUser(req.userId);
         return res.status(200).json({activeMatch});
     } catch (error) {
         console.error('Active match recovery error' , error);
@@ -42,9 +39,54 @@ app.get('api/matches/active' , async(req,res)=>{
 
 } )
 
+app.get('/api/places/autocomplete' , requireAuth , async(req,res)=>{
+    try {
+        const query = req.query.q?.trim();
+        const {lat , lng} = req.query;
+
+        if(!query || query.length < 3){
+            return res.status(200).json({predictions:[]});
+        }
+
+        const params = new URLSearchParams({
+            input : query,
+            api_key : process.env.OLA_MAPS_API_KEY
+        })
+
+        if(lat && lng){
+            params.append('location' , `${lat},${lng}`);
+        }
+
+        const olaRes = await fetch(`https://api.olamaps.io/places/v1/autocomplete?${params.toString()}`,
+            { headers: { 'X-Request-Id': crypto.randomUUID() } }
+        )
+
+        if(!olaRes.ok){
+            throw new Error(`Ola maps responded with ${olaRes.status}`);
+        }
+
+        const data = olaRes.json();
+
+        const predictions = (data.predictions || []).map((place) =>({
+            placeId : place.placeId ,
+            mainText : place.structured_formatting?.main_text || place.description,
+            secondaryText : place.structured_formatting?.secondary_text || '',
+            descritpion : place.description,
+            lat : place.geometry?.location.lat??null,
+            lng : place.geometry?.location.lng??null
+        }))
+
+        return res.status(200).json({predictions:[]});
+
+    } catch (error) {
+        console.error("Autocomplete proxy error",error);
+        res.status(500).json({error:'Failed to fetch place suggestion'});
+    }
+})
+
 const userSocketMap = new Map();
 
-//Applying the middleware 
+//Applying the middleware for auth before the connection is maintained 
 io.use(socketAuthMiddleware);
 
 //Listen for web socket connection
