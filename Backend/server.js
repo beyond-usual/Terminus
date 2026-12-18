@@ -275,6 +275,26 @@ io.on('connection',(socket)=>{ //here we create the connection and store the ret
         
     })
 
+    //This runs when page is refreshed or website is opened again , first get api/matches/active is called which takes the matchId then this runs to rejoin the match chat 
+    socket.on('rejoin_match' , async({matchId})=>{
+        try {
+            if(!matchId) return;
+
+            const activeMatch = getActiveMatchForUser(userId);
+            if(!activeMatch || activeMatch.id !== matchId){
+                return socket.emit('error' , {message : 'Not authorised to join this match'});
+            }
+
+            const roomName = `match:${matchId}`;
+            socket.join(roomName);
+            socket.emit('rejoin_success',{matchId});
+            console.log(`User ${userId} rejoined the chat room ${roomName}`);
+        } catch (error) {
+            console.error('Rejoin match Error',error);
+            socket.emit('error', {message: "Failed to rejoin match room"});
+        }
+    })
+
     socket.on('send_message' , ({matchId , text})=>{
         const cleanText = text?.trim(); 
         if(!matchId || !cleanText){
