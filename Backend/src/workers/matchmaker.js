@@ -2,91 +2,94 @@ import { redisClient } from '../config/redis.js';
 import { calculateEstimatedFare, getRouteMetrics } from '../services/olaMaps.js';
 import crypto from 'crypto';
 
+const sweepExpiredMatches = async(io , userSocketMap)=>{
+    const now = Date.now();
+
+    const expiredMatches = await redisClient.zRangeByScore('pending_matches' , 0 , now);
+
+    for(const matchId of expiredMatches){
+        //Remove from the tracker first so that it isn't processed twice
+        await redisClient.zRem('pending_matches' , matchId);
+
+        const matchKey = `match:${matchId}`;
+        const match = await redisClient.hGetAll(matchKey);
+        if(!match || !match.userA) continue;  // this is to check if someone cancelled at the exact time when the timer stopped but before backend actually deleted the match automatically , userA check is for checking whether the payload is empty.
+
+        const deleted = await redisClient.del(matchKey);  //if deletion is done by this statement , it return 1 else 0.
+        //Atomic Lock for checking if the deletioin was done after hGetAll or not
+        if(deleted === 0) continue; //this means it was deleted
+
+        const participants = [
+            {userId : match.userA , status:match.statusA},
+            {userId : match.userB , status:match.statusB}
+        ];
+
+        for(const {userId , status} of participants){
+            const socketId = userSocketMap.get(userId);
+            if(status === 'accepted'){
+                const req = await redisClient.hGetAll(`request:${userId}`);
+                if(req && req.pickup_lat && req.pickup_lng){
+                    await redisClient.geoAdd(match.queueKey , {
+                        longitude : parseFloat(req.pickup_lng),
+                        latitude : parseFloat(req.pickup_lat),
+                        member : userId 
+                    });
+                    await redisClient.sAdd('active_queues' , match.queueKey);
+                }
+
+                if(socketId){
+                    io.to(socketId).emit('match_expired' , {
+                        matchId , 
+                        requeued:true,
+                        message:"Co-rider did not respond in time, you have been requeued"
+                    });
+                }
+            }
+            else{
+                await redisClient.del(`request:${userId}`);
+
+                if(socketId){
+                    io.to(socketId).emit('match_expired' , {
+                        matchId , 
+                        requeued : false,
+                        message: "Match timed out because you did not respond in time"
+                    });
+                }
+            }
+            console.log(`Match ${matchId} TIMED OUT. Sweeper cleaned up both riders.`);
+        }
+    }
+};
+
 //We keep running this loop continuously in the background
 export const startMatchmaker = (io , userSocketMap) =>{
     console.log("Matchmaker worker started. Scanning for pools ...");
 
     setInterval(async()=>{
         try {
-            const sweepExpiredMatches = async(io , userSocketMap)=>{
-                const now = Date.now();
-
-                const expiredMatches = await redisClient.zRangeByScore('pending_matches' , 0 , now);
-
-                for(const matchId of expiredMatchIds){
-                    //Remove from the tracker first so that it isn't processed twice
-                    await redisClient.zRem('pending_matches' , matchId);
-
-                    const matchKey = `match:${matchId}`;
-                    const match = await redisClient.hGetAll(matchKey);
-                    if(!match || !match.userA) continue;  // this is to check if someone cancelled at the exact time when the timer stopped but before backend actually deleted the match automatically , userA check is for checking whether the payload is empty.
-
-                    await redisClient.del(matchKey);  //if deletion is done by this statement , it return 1 else 0.
-                    //Atomic Lock for checking if the deletioin was done after hGetAll or not
-                    if(deleted === 0) continue; //this means it was deleted
-
-                    const participants = [
-                        {userId : match.userA , status:match.statusA},
-                        {userId : match.userB , status:match.statusB}
-                    ]
-
-                    for(const {userId , status} of participants){
-                        if(status === 'accepted'){
-                            const req = await redisClient.hGetAll(`request:${userId}`);
-                            if(req && req.pickup_lat && req.pickup_lng){
-                                await redisClient.geoAdd(match.queueKey , {
-                                    longitude : pickup_lng,
-                                    latitude : pickup_lat,
-                                    member : userId 
-                                })
-                                await redisClient.sAdd('active_queues' , match.queueKey);
-                            }
-
-                            if(socketId){
-                                Socket.to(socketId).emit('match_expired' , {
-                                    matchId , 
-                                    requeued:true,
-                                    message:"Co-rider did not respond in time, you have been requeued"
-                                })
-                            }
-                        }
-                        else{
-                            await redisClient.del(`request:${userId}`);
-
-                            if(socketId){
-                                io.to(socketId).emit('match_expired' , {
-                                    matchId , 
-                                    requeued : false,
-                                    message: "Match timed out because you did not respond in time"
-                                });
-                            }
-                        }
-                        console.log(`Match ${matchId} TIMED OUT. Sweeper cleaned up both riders.`);
-                    }
-                }
-            }
+            await sweepExpiredMatches(io , userSocketMap);
 
             const queues = await redisClient.sMembers('active_queues');
 
-            for(const queueKey of queues){
-                const waitingUsers = await redisClient.zRange(queueKey , 0 ,-1); //zRange returns a sorted set and we get all its elements from first to last
+            for (const queueKey of queues) {
+                const waitingUsers = await redisClient.zRange(queueKey, 0, -1); //zRange returns a sorted set and we get all its elements from first to last
 
                 //deleting the queue with the queueKey which does not have any member
-                if(waitingUsers.length === 0){
-                    await redisClient.sRem('active_queues',queueKey);
+                if (waitingUsers.length === 0) {
+                    await redisClient.sRem('active_queues', queueKey);
                     continue;
                 }
 
-                if(waitingUsers.length < 2){
+                if (waitingUsers.length < 2) {
                     continue;
                 }
 
                 //1.Prefetch every waiting user's hash into the ram which are currently in the queue for a destination
                 const userRequests = new Map();
-                for(const userId of waitingUsers){
+                for (const userId of waitingUsers) {
                     const req = await redisClient.hGetAll(`request:${userId}`);
-                    if(req && req.party_size){
-                        userRequests.set(userId , req);
+                    if (req && req.party_size) {
+                        userRequests.set(userId, req);
                     }
                 }
 
@@ -94,116 +97,120 @@ export const startMatchmaker = (io , userSocketMap) =>{
                 const candidatePairs = [];
                 const seenPairs = new Set();
 
-                for(const anchorUser of waitingUsers){
+                for (const anchorUser of waitingUsers) {
                     const reqA = userRequests.get(anchorUser);
-                    if(!reqA) continue;
+                    if (!reqA) continue;
 
                     //Fetching the neighbours within 1 km from this user
                     const nearby = await redisClient.geoSearchWith(
-                        queueKey , 
+                        queueKey,
                         anchorUser,
-                        {radius : 1 , unit : 'km'},
+                        { radius: 1, unit: 'km' },
                         ['WITHDIST'],
-                        {SORT : 'ASC'}
+                        { SORT: 'ASC' }
                     )
 
-                    for(const neighbour of nearby){
+                    for (const neighbour of nearby) {
                         const otherUser = neighbour.member;
-                        if(otherUser === anchorUser) continue;
+                        if (otherUser === anchorUser) continue;
 
-                        const pairKey = [anchorUser , otherUser].sort().join(':');
-                        if(seenPairs.has(pairKey)) continue;
+                        const pairKey = [anchorUser, otherUser].sort().join(':');
+                        if (seenPairs.has(pairKey)) continue;
 
                         seenPairs.add(pairKey);
 
                         const reqB = userRequests.get(otherUser);
-                        if(!reqB) continue;
+                        if (!reqB) continue;
 
                         //Capacity check
                         const totalPax = parseInt(reqA.party_size) + parseInt(reqB.party_size);
-                        if(totalPax > 4) continue;
+                        if (totalPax > 4) continue;
+
+                        //Vehicle preference check
+                        if(reqA.preferred_vehicle && reqB.preferred_vehicle && reqA.preferred_vehicle !== reqB.preferred_vehicle) continue;
 
                         candidatePairs.push({
-                            userA : anchorUser,
-                            userB : otherUser,
+                            userA: anchorUser,
+                            userB: otherUser,
                             reqA,
                             reqB,
-                            distanceKm : parseFloat(neighbour.distance)
+                            distanceKm: parseFloat(neighbour.distance)
                         })
                     }
                 }
 
-                candidatePairs.sort((a,b)=> a.distanceKm - b.distanceKm);
+                candidatePairs.sort((a, b) => a.distanceKm - b.distanceKm);
 
                 //4.Walk sorted pairs : lock non overlapping winners and verify fares
                 const alreadyMatched = new Set();
 
-                for(const pair of candidatePairs){
-                    const {userA , userB , reqA , reqB} = pair;
+                for (const pair of candidatePairs) {
+                    const { userA, userB, reqA, reqB } = pair;
 
                     //Guard 1:skip the pair if either of the user has already been matched 
-                    if(alreadyMatched.has(userA) || alreadyMatched.has(userB)){
+                    if (alreadyMatched.has(userA) || alreadyMatched.has(userB)) {
                         continue;
                     }
 
                     //Guard 2:Lock both of the users out of the queue individually
-                    const remA = await redisClient.zRem(queueKey , userA);
-                    const remB = await redisClient.zRem(queueKey , userB);
+                    const remA = await redisClient.zRem(queueKey, userA);
+                    const remB = await redisClient.zRem(queueKey, userB);
 
-                    if(remA === 0 || remB === 0){
+                    if (remA === 0 || remB === 0) {
                         //One of the rider cancelled the match or vanished midway
-                        if(remA === 1){
-                            await redisClient.geoAdd(queueKey , {
-                                longitude : parseFloat(reqA.pickup_lng),
-                                latitude : parseFloat(reqA.pickup_lat),
-                                member : userA
+                        if (remA === 1) {
+                            await redisClient.geoAdd(queueKey, {
+                                longitude: parseFloat(reqA.pickup_lng),
+                                latitude: parseFloat(reqA.pickup_lat),
+                                member: userA
                             })
                         }
-                        if(remB === 1){
-                            await redisClient.geoAdd(queueKey , {
-                                longitude : parseFloat(reqB.pickup_lng),
-                                latitude : parseFloat(reqB.pickup_lat),
-                                member:userB
+                        if (remB === 1) {
+                            await redisClient.geoAdd(queueKey, {
+                                longitude: parseFloat(reqB.pickup_lng),
+                                latitude: parseFloat(reqB.pickup_lat),
+                                member: userB
                             })
                         }
                         continue;
                     }
-                
+
 
                     //Now we have a match and now we apply the ola maps api math for rest part
                     //The Financial Math
-                
+
                     console.log(`Checking financials for ${userA} and ${userB}...`);
                     //1.Fetch real world distance and time from olaMaps
                     //Then fetch pickup coordinates from the hash
                     const routeMetrics = await getRouteMetrics(
-                        reqA.pickup_lat , reqA.pickup_lng , reqA.dest_lat , reqA.dest_lng
+                        reqA.pickup_lat, reqA.pickup_lng, reqA.dest_lat, reqA.dest_lng
                     );
 
                     //If ola api crashes or returns null
-                    if(!routeMetrics){
+                    if (!routeMetrics) {
                         console.log(`Ola api failed , restoring ${userA} and ${userB} to queue`);
-                        await redisClient.geoAdd(queueKey , [
-                            {longitude : reqA.pickup_lng , latitude:reqA.pickup_lat , member:userA},
-                            {longitude : reqB.pickup_lng , latitude:reqB.pickup_lat , member:userB}
+                        await redisClient.geoAdd(queueKey, [
+                            { longitude: reqA.pickup_lng, latitude: reqA.pickup_lat, member: userA },
+                            { longitude: reqB.pickup_lng, latitude: reqB.pickup_lat, member: userB }
                         ]);
                         continue;
                     }
 
-                    //2.Calculate the estimated fare for a mini
-                    const sharedFare = calculateEstimatedFare(routeMetrics.distanceKm , routeMetrics.durationMins , 'Mini');
+                    //2.Calculate the estimated fare for the matched vehicle type
+                    const vehicleType = reqA.preferred_vehicle || 'Mini';
+                    const sharedFare = calculateEstimatedFare(routeMetrics.distanceKm , routeMetrics.durationMins , vehicleType);
 
                     //3.The platform cut and split logic
                     const baselineA = parseInt(reqA.baseline_fare);
                     const baselineB = parseInt(reqB.baseline_fare);
                     const totalBaseline = baselineA + baselineB //The total regular fare without share
-                    const totalSavings = totalBaseline - sharedFare ; //Estimated profit/savings by the two parties combined
+                    const totalSavings = totalBaseline - sharedFare; //Estimated profit/savings by the two parties combined
 
-                    if(totalSavings <= 1/10 * totalBaseline){
+                    if (totalSavings <= 1 / 10 * totalBaseline) {
                         console.log(`Financials failed. No efficient savings generated.`);
-                        await redisClient.geoAdd(queueKey , [
-                            {longitude : reqA.pickup_lng , latitude : reqA.pickup_lat  , member: userA},
-                            {longitude : reqB.pickup_lng , latitude : reqB.pickup_lat  , member: userB},
+                        await redisClient.geoAdd(queueKey, [
+                            { longitude: reqA.pickup_lng, latitude: reqA.pickup_lat, member: userA },
+                            { longitude: reqB.pickup_lng, latitude: reqB.pickup_lat, member: userB },
                         ])
                         continue;
                     }
@@ -217,7 +224,7 @@ export const startMatchmaker = (io , userSocketMap) =>{
 
                     const savingsA = baselineA - rawCostA;
                     const savingsB = baselineB - rawCostB;
-                    
+
                     const PlatformCut = 0.30;
                     const feeA = savingsA * PlatformCut;
                     const feeB = savingsB * PlatformCut;
@@ -237,7 +244,7 @@ export const startMatchmaker = (io , userSocketMap) =>{
 
                     const expiresAt = Date.now() + 90_000;
 
-                    await redisClient.hSet(matchKey , {
+                    await redisClient.hSet(matchKey, {
                         queueKey,
                         userA,
                         userB,
@@ -247,16 +254,16 @@ export const startMatchmaker = (io , userSocketMap) =>{
                         finalBillA: String(finalBillA),
                         finalBillB: String(finalBillB),
                         feeA: String(Math.round(feeA)),
-                        feeB: String(Math.round(feeB)) 
+                        feeB: String(Math.round(feeB))
                     });
 
-                    await redisClient.expire(matchKey , 120);
-                    await redisClient.zAdd('pending_matches' , {score:expiresAt , value:matchId });
+                    await redisClient.expire(matchKey, 120);
+                    await redisClient.zAdd('pending_matches', { score: expiresAt, value: matchId });
 
                     const matchPayloadA = {
                         matchId,
                         status : 'match_found',
-                        vehicle : 'Mini',
+                        vehicle : vehicleType,
                         totalFare : sharedFare,
                         yourSplit : finalBillA ,
                         platformFee : feeA,
@@ -266,7 +273,7 @@ export const startMatchmaker = (io , userSocketMap) =>{
                     const matchPayloadB = {
                         matchId,
                         status : 'match_found',
-                        vehicle : 'Mini',
+                        vehicle : vehicleType,
                         totalFare : sharedFare,
                         yourSplit : finalBillB,
                         platformFee : feeB,
@@ -278,19 +285,19 @@ export const startMatchmaker = (io , userSocketMap) =>{
                     alreadyMatched.add(userA);
                     alreadyMatched.add(userB);
 
-                    if(socketIdA){
-                        io.to(socketIdA).emit('match_found',{...matchPayloadA , saved : baselineA - finalBillA});
+                    if (socketIdA) {
+                        io.to(socketIdA).emit('match_found', { ...matchPayloadA, saved: baselineA - finalBillA });
                     }
-                    if(socketIdB){
-                        io.to(socketIdB).emit('match_found',{...matchPayloadB , saved : baselineB - finalBillB});
+                    if (socketIdB) {
+                        io.to(socketIdB).emit('match_found', { ...matchPayloadB, saved: baselineB - finalBillB });
                     }
-                
+
 
                 }
             }
-        } 
-        catch (error) {
-            console.error("Matchmaker Error:",error);
         }
-    },5000);
+        catch (error) {
+            console.error("Matchmaker Error:", error);
+        }
+    }, 5000);
 }

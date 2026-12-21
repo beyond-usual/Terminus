@@ -8,7 +8,7 @@ const supabaseURL = process.env.SUPABASE_URL;
 const supabaseKEY = process.env.SUPABASE_SECRET_KEY;
 
 if(!supabaseKEY || !supabaseURL){
-    throw new ERROR("Missing Supabase environment variable!");
+    throw new Error("Missing Supabase environment variable!");
 }
 
 //Initialize the supabase client with admin privileges for the backend

@@ -4,7 +4,7 @@ import {Server} from "socket.io";
 import { redisClient,connectRedis } from "./src/config/redis.js";
 import { requireAuth , socketAuthMiddleware } from "./src/middleware/auth.js";
 import { startMatchmaker } from "./src/workers/matchmaker.js";
-import { getActiveMatchForUser, saveConfirmedMatch } from "./src/services/matchService.js";
+import { completeMatch, getActiveMatchForUser, saveConfirmedMatch } from "./src/services/matchService.js";
 import dotenv from 'dotenv';
 import crypto from 'crypto';
 import geohash from 'ngeohash';
@@ -17,10 +17,10 @@ const app = express();
 app.use(cors({
     origin : process.env.FRONTEND_URL || 'http://localhost:3000',
     methods : ['GET' , 'POST' , 'PATCH' , 'OPTIONS'],
-    allowedHeaders : ['Content_Type' , 'Authorization']
+    allowedHeaders : ['Content-Type' , 'Authorization']
 }))
 
-app.use(express.json);
+app.use(express.json());
 
 //Wrap express with the raw HTTP server
 const server = http.createServer(app);
@@ -74,18 +74,18 @@ app.get('/api/places/autocomplete' , requireAuth , async(req,res)=>{
             throw new Error(`Ola maps responded with ${olaRes.status}`);
         }
 
-        const data = olaRes.json();
+        const data = await olaRes.json();
 
         const predictions = (data.predictions || []).map((place) =>({
             placeId : place.placeId ,
             mainText : place.structured_formatting?.main_text || place.description,
             secondaryText : place.structured_formatting?.secondary_text || '',
-            descritpion : place.description,
+            description : place.description,
             lat : place.geometry?.location.lat??null,
             lng : place.geometry?.location.lng??null
         }))
 
-        return res.status(200).json({predictions:[]});
+        return res.status(200).json({predictions});
 
     } catch (error) {
         console.error("Autocomplete proxy error",error);
@@ -93,7 +93,7 @@ app.get('/api/places/autocomplete' , requireAuth , async(req,res)=>{
     }
 })
 
-app.patch('api/matches/:matchId/complete' , requireAuth , async(req,res)=>{
+app.patch('/api/matches/:matchId/complete' , requireAuth , async(req,res)=>{
     try {
         const {matchId} = req.params;
         const completedMatch = await completeMatch(matchId,req.UserId);
@@ -105,7 +105,7 @@ app.patch('api/matches/:matchId/complete' , requireAuth , async(req,res)=>{
         const roomName = `match:${matchId}`;
         io.to(roomName).emit('match_completed' , {
             matchId,
-            completedBy : req.userId
+            completedBy : req.UserId
         });
         io.in(roomName).socketsLeave(roomName);
         return res.status(200).json({match : completedMatch});
